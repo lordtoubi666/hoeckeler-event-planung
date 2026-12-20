@@ -1,0 +1,21 @@
+name = "hoeckeler-event-planung-staging"
+main = "src/entry.py"
+compatibility_date = "2026-12-19"
+compatibility_flags = ["python_workers"]
+workers_dev = true
+preview_urls = false
+# No custom-domain route until staging acceptance.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+[[d1_databases]]
+binding = "DB"
+database_name = "hoeckeler-event-staging"
+database_id = "REPLACE_WITH_NEW_STAGING_D1_ID"
+migrations_dir = "migrations"
+[[r2_buckets]]
+binding = "DOCUMENTS"
+bucket_name = "hoeckeler-event-staging"
+[triggers]
+crons = ["0 * * * *"]
