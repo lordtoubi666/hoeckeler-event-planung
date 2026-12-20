@@ -5,7 +5,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/"src")]
 from build import build
 build()
-import domain,runtime,store
+import domain,runtime,store,app_auth
 from prepare_import import prepare
 
 def fixture():
@@ -19,22 +19,72 @@ class TestDomain(unittest.IsolatedAsyncioTestCase):
         self.context=runtime.current.set(self.tx)
         self.cookie=""
     async def asyncTearDown(self):runtime.current.reset(self.context)
-    async def req(self,method,path,body=None,role="admin"):
-        if role:
-            user="usr_a" if role=="admin" else "usr_b"
-            cookie="hes_session="+domain._sign({"uid":user,"exp":9999999999})
-        else:cookie=""
+    async def req(self,method,path,body=None,role="admin",cookie=None):
+        if cookie is None:
+            if role:
+                user=next(u for u in self.data["users"] if u["id"]==("usr_a" if role=="admin" else "usr_b"))
+                cookie=app_auth.issue(self.data,user).split(";",1)[0]
+            else:cookie=""
         b=json.dumps(body or {}).encode()
         h=domain.Handler(path,{"Cookie":cookie,"Content-Length":str(len(b)),"Host":"staging.example","X-Forwarded-Proto":"https"},b,"test")
         await getattr(h,"do_"+method)()
         return h
+    def cred(self,password="Test-password-very-long",salt="abcdef0123456789"*2):
+        return {"salt":salt,"proof":hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),600000).hex()}
     async def test_login_legacy_hash(self):
-        h=await self.req("POST","/api/login",{"username":"admin","password":"Test-password-very-long"},None)
+        credential=self.cred()
+        h=await self.req("POST","/api/login",{"username":"admin","password":"Test-password-very-long","credential":credential},None)
         self.assertEqual(h.status,200);self.assertIn("Secure",h.response_headers["Set-Cookie"])
-        for _ in range(5):
-            h=await self.req("POST","/api/login",{"username":"admin","password":"no"},None)
+        self.assertEqual(self.data["users"][0]["password_scheme"],app_auth.SCHEME)
+        self.assertNotEqual(self.data["users"][0]["password_hash"],credential["proof"])
+        self.assertEqual((await self.req("POST","/api/login",{"username":"admin","proof":credential["proof"]},None)).status,200)
+        for _ in range(3):
+            h=await self.req("POST","/api/login",{"username":"admin","proof":"0"*64},None)
             self.assertEqual(h.status,401)
-        self.assertEqual((await self.req("POST","/api/login",{"username":"admin","password":"no"},None)).status,429)
+        self.assertEqual((await self.req("POST","/api/login",{"username":"admin","proof":"0"*64},None)).status,429)
+    async def test_user_lifecycle(self):
+        c=self.cred("employee-test-123")
+        req={"username":"new_worker","role":"employee","display_name":"Synthetic Person","credential":c}
+        self.assertEqual((await self.req("POST","/api/users",req,"employee")).status,403)
+        self.assertEqual((await self.req("POST","/api/users",{"username":"bad","password":"plaintext"})).status,400)
+        h=await self.req("POST","/api/users",req)
+        self.assertEqual(h.status,201)
+        uid=json.loads(h.wfile.getvalue())["id"]
+        h=await self.req("POST","/api/login",{"username":"new_worker","proof":c["proof"]},None)
+        self.assertEqual(h.status,200)
+        cookie=h.response_headers["Set-Cookie"].split(";",1)[0]
+        self.assertEqual((await self.req("GET","/api/state",role=None,cookie=cookie)).status,403)
+        self.assertEqual((await self.req("GET","/api/me",role=None,cookie=cookie)).status,200)
+        new=self.cred("new-worker-test-password","1234567890abcdef"*2)
+        h=await self.req("POST","/api/change-password",{"current_proof":c["proof"],"credential":new},role=None,cookie=cookie)
+        self.assertEqual(h.status,200)
+        self.assertEqual((await self.req("GET","/api/me",role=None,cookie=cookie)).status,401)
+        cookie=h.response_headers["Set-Cookie"].split(";",1)[0]
+        self.assertEqual((await self.req("GET","/api/state",role=None,cookie=cookie)).status,200)
+        self.assertEqual((await self.req("POST","/api/events",{"name":"Denied"},role=None,cookie=cookie)).status,403)
+        self.assertEqual((await self.req("POST","/api/logout",role=None,cookie=cookie)).status,200)
+        self.assertEqual((await self.req("GET","/api/me",role=None,cookie=cookie)).status,401)
+        h=await self.req("POST","/api/login",{"username":"new_worker","proof":new["proof"]},None)
+        cookie=h.response_headers["Set-Cookie"].split(";",1)[0]
+        self.assertEqual((await self.req("PATCH","/api/users/"+uid,{"active":False})).status,200)
+        self.assertEqual((await self.req("GET","/api/me",role=None,cookie=cookie)).status,401)
+    async def test_session_and_backup(self):
+        signed="hes_session="+domain._sign({"uid":"usr_a","exp":9999999999})
+        self.assertEqual((await self.req("GET","/api/me",role=None,cookie=signed)).status,401)
+        h=await self.req("GET","/api/backup")
+        self.assertEqual(h.status,200)
+        data=json.loads(h.wfile.getvalue())
+        self.assertNotIn("_app_sessions",data)
+        self.assertNotIn("_app_throttle",data)
+    async def test_invitation_acceptance(self):
+        h=await self.req("POST","/api/invites",{"email":"synthetic@example.test","role":"manager","display_name":"Synthetic Manager"})
+        self.assertEqual(h.status,201)
+        token=json.loads(h.wfile.getvalue())["link"].rsplit("/",1)[-1]
+        body={"token":token,"username":"manager","display_name":"Synthetic Manager","credential":self.cred()}
+        h=await self.req("POST","/api/accept-invite",body,None)
+        self.assertEqual(h.status,200)
+        self.assertEqual(json.loads(h.wfile.getvalue())["user"]["role"],"manager")
+        self.assertEqual((await self.req("POST","/api/accept-invite",body,None)).status,410)
     async def test_event_and_access(self):
         body={"name":"Test Event","start_date":"2027-02-01","end_date":"2027-02-01"}
         self.assertEqual((await self.req("POST","/api/events",body,"employee")).status,403)
@@ -49,56 +99,6 @@ class TestDomain(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.status,200)
         with zipfile.ZipFile(BytesIO(h.wfile.getvalue())) as z:self.assertIn("xl/worksheets/sheet1.xml",z.namelist())
         self.assertEqual((await self.req("GET","/api/state",role=None)).status,401)
-    async def test_verified_access_mapping_and_roles(self):
-        class Access:
-            aud="a"*64
-            async def getIdentity(self): return types.SimpleNamespace(email="ADMIN@example.test")
-        env=types.SimpleNamespace(ACCESS_USERS='{"admin@example.test":"usr_a"}',ACCESS_ISSUER="https://test.cloudflareaccess.com",ACCESS_AUD="a"*64,ACCESS_HOST="test.test.workers.dev")
-        self.assertEqual(await runtime.verified_access_user(types.SimpleNamespace(access=Access()),env),"usr_a")
-        self.assertIsNone(await runtime.verified_access_user(types.SimpleNamespace(),env))
-        self.assertIsNone(await runtime.verified_access_user(types.SimpleNamespace(access=Access()),types.SimpleNamespace(**{**vars(env),"ACCESS_USERS":'{}'})))
-        self.tx.access_mode=True
-        self.tx.access_user_id="usr_b"
-        self.assertEqual((await self.req("POST","/api/events",{"name":"Denied"},"admin")).status,403)
-        self.assertEqual(json.loads((await self.req("GET","/api/me",role="admin")).wfile.getvalue())["user"]["id"],"usr_b")
-        self.tx.access_user_id="usr_a"
-        self.assertEqual((await self.req("POST","/api/login",{"username":"admin","password":"anything"})).status,403)
-        self.assertEqual((await self.req("GET","/api/me",role=None)).status,200)
-        self.data["users"][0]["active"]=False
-        self.assertEqual((await self.req("GET","/api/me",role="admin")).status,401)
-        self.tx.access_user_id=None
-        self.assertEqual((await self.req("GET","/api/me",role="admin")).status,401)
-    async def test_access_assertion_validation(self):
-        import time
-        from unittest.mock import AsyncMock, patch
-        issuer="https://test.cloudflareaccess.com"; aud="a"*64
-        env=types.SimpleNamespace(ACCESS_ISSUER=issuer,ACCESS_AUD=aud,ACCESS_HOST="test.test.workers.dev",ACCESS_USERS='{"admin@example.test":"usr_a"}')
-        def encoded(x):return base64.urlsafe_b64encode(json.dumps(x).encode()).decode().rstrip("=")
-        claims={"iss":issuer,"aud":[aud],"type":"app","iat":int(time.time())-10,"exp":int(time.time())+600,"email":"admin@example.test"}
-        def token(extra=None,header=None):
-            return encoded(header or {"alg":"RS256","kid":"test"})+"."+encoded({**claims,**(extra or {})})+".c2ln"
-        ctx=types.SimpleNamespace()
-        with patch.object(runtime,"_verify_rs256",new=AsyncMock(return_value=True)) as verify:
-            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token()}),("usr_a","verified"))
-            self.assertEqual(await runtime.access_account(ctx,env,{"Cookie":"CF_Authorization="+token()}),("usr_a","verified"))
-            for extra in ({"aud":["b"*64]},{"iss":"https://wrong.cloudflareaccess.com"},{"exp":0},{"type":"identity"},{"email":""},{"iat":int(time.time())+3600}):
-                self.assertTrue((await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token(extra)}))[1].startswith("invalid_assertion:"))
-            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token(header={"alg":"none","kid":"test"})}),(None,"invalid_assertion:jwt_algorithm"))
-            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Authenticated-User-Email":"admin@example.test"}),(None,"no_assertion"))
-            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token({"email":"outsider@example.test"})}),(None,"unmapped"))
-            verify.return_value=False
-            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token()}),(None,"invalid_assertion:signature"))
-        self.assertTrue(runtime.access_login_url(env).startswith(issuer+"/cdn-cgi/access/login/test.test.workers.dev?"))
-    async def test_access_fails_closed_when_rotating_keys_unavailable(self):
-        import time
-        from unittest.mock import AsyncMock, patch
-        issuer="https://test.cloudflareaccess.com"; aud="a"*64
-        env=types.SimpleNamespace(ACCESS_ISSUER=issuer,ACCESS_AUD=aud,ACCESS_HOST="test.test.workers.dev",ACCESS_USERS='{"admin@example.test":"usr_a"}')
-        def encoded(x):return base64.urlsafe_b64encode(json.dumps(x).encode()).decode().rstrip("=")
-        token=encoded({"alg":"RS256","kid":"rotating"})+"."+encoded({"iss":issuer,"aud":[aud],"type":"app","iat":int(time.time())-10,"exp":int(time.time())+600,"email":"admin@example.test"})+".c2ln"
-        with patch.object(runtime,"_verify_rs256",new=AsyncMock(side_effect=runtime.AccessValidationError("jwks_network"))):
-            self.assertEqual(await runtime.access_account(types.SimpleNamespace(),env,{"Cf-Access-Jwt-Assertion":token}),(None,"invalid_assertion:jwks_network"))
-        self.assertFalse(hasattr(runtime,"_FALLBACK_JWKS"))
     async def test_documents(self):
         files={}
         async def put(e,n,p):files[runtime.key(e,n)]=p

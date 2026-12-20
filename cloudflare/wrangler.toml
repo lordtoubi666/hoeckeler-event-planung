@@ -1,25 +1,19 @@
-name = "hoeckeler-event-planung-staging"
+name = "hoeckeler-event-planung-auth-staging"
 main = "src/entry.py"
 compatibility_date = "2026-12-19"
 compatibility_flags = ["python_workers"]
 workers_dev = true
 preview_urls = false
 # No custom-domain route until staging acceptance.
-[vars]
-ACCESS_ISSUER = "https://bitter-heart-2753.cloudflareaccess.com"
-ACCESS_AUD = "bd3c811575ae3d8938249a9194e3cfb4000b5893214bc843219a29bd51eb0059"
-ACCESS_HOST = "hoeckeler-event-planung-staging.tobias-loosli.workers.dev"
 # Serve the bundled static shell directly from the Worker to retain ctx.access.
 [observability.logs]
 enabled = true
 invocation_logs = false
 [[d1_databases]]
 binding = "DB"
-database_name = "hoeckeler-event-staging"
-database_id = "REPLACE_WITH_NEW_STAGING_D1_ID"
+database_name = "hoeckeler-event-auth-staging"
+database_id = "REPLACE_WITH_AUTH_STAGING_D1_ID"
 migrations_dir = "migrations"
 [[r2_buckets]]
 binding = "DOCUMENTS"
-bucket_name = "hoeckeler-event-staging"
-[triggers]
-crons = ["0 * * * *"]
+bucket_name = "hoeckeler-event-auth-staging"

@@ -94,6 +94,8 @@ MAX_EVENT_FILE_BYTES=20*1024*1024
     out=Convert().visit(out)
     ast.fix_missing_locations(out)
     content=ast.unparse(out)+"\n"
+    from patch_app_auth import patch_domain
+    content=patch_domain(content)
     compile(content,"domain.py","exec")
     (ROOT/"src/domain.py").write_text(content)
     # The original local bootstrap account is deliberately disabled on Workers.
@@ -101,22 +103,41 @@ MAX_EVENT_FILE_BYTES=20*1024*1024
     html=index.read_text()
     html=replace_once(html,'<div class="login-hint">Erststart: admin / ChangeMe123! &nbsp;–&nbsp; Passwort danach ändern.</div>','<div class="login-hint">Staging – nur Testdaten.</div>')
     html=replace_once(html,"v44 Employee Experience","v55 · Cloudflare Staging")
-    # Keep existing account management and data; replace the legacy password login screen.
-    start=html.index('    <p>Bitte anmelden.</p>')
-    end=html.index('    <div id="loginError"',start)
-    html=html[:start]+'    <p>Die Anmeldung erfolgt über Cloudflare Access per E-Mail.</p>\n    <p>Falls dein Konto nicht zugeordnet ist, kontaktiere den Administrator.</p>\n    <a class="primary" href="/cdn-cgi/access/logout">Mit anderer E-Mail anmelden</a>\n    <div class="login-hint">Staging – nur Testdaten.</div>\n'+html[end:]
-    # Remove password settings; authentication now belongs to Access.
-    start=html.index('<div class="panel"><div class="panel-head"><div><h3>Passwort ändern</h3>')
-    end=html.index('</form></div>',start)+len('</form></div>')
-    html=html[:start]+'<div class="panel"><h3>Anmeldung</h3><p>Cloudflare Access – E-Mail-Verifizierung.</p></div>'+html[end:]
+    html=html.replace('minlength="10"','minlength="12"')
+    html=html.replace("v55 · Cloudflare Staging","v55 · App-Login Staging")
+    html=html.replace("Reset-Code an die hinterlegte E-Mail-Adresse und/oder Mobilnummer senden.","Falls kein Reset-Code ankommt, wende dich an den Administrator. E-Mail-/SMS-Versand ist nur mit konfiguriertem Versanddienst verfügbar.")
+    gate='<div id="passwordGate" class="login-overlay hidden"><form id="passwordGateForm" class="login-card"><h1>Passwort ändern</h1><p>Bitte setze zuerst dein persönliches Passwort.</p><label>Aktuelles Passwort<input name="current_password" type="password" autocomplete="current-password" required></label><label>Neues Passwort<input name="new_password" type="password" minlength="12" autocomplete="new-password" required></label><label>Passwort bestätigen<input name="confirm_password" type="password" minlength="12" autocomplete="new-password" required></label><button class="primary">Passwort speichern</button><button type="button" id="passwordGateLogout" class="secondary">Abmelden</button><div id="passwordGateError" class="form-error"></div></form></div>'
+    html=replace_once(html,'<div id="inviteOverlay"',gate+'\n<div id="inviteOverlay"')
     index.write_text(html)
     app=ROOT/"public/app.js"
     js=app.read_text()
-    js=replace_once(js,"if($('#logoutButton'))$('#logoutButton').onclick=async()=>{try{await api('/api/logout',{method:'POST',body:'{}'})}finally{state.current_user=null;appliedDefaultView=false;showLogin()}};","if($('#logoutButton'))$('#logoutButton').onclick=()=>{window.location.assign('/cdn-cgi/access/logout')};")
-    app.write_text(js)
+    js=replace_once(js,"const api=async(url,opts={})=>{","const api=async(url,opts={})=>{\n  opts=await authRequest(url,opts);")
+    js=replace_once(js,"state.current_user=null;appliedDefaultView=false;showLogin()","state.current_user=null;window.location.replace('/')")
+    js=replace_once(js,"}catch(e){if(e.status===401){appliedDefaultView=false;return showLogin()}throw e}","}catch(e){if(e.status===401){appliedDefaultView=false;return showLogin()}if(e.payload?.code==='password_change_required'){const r=await api('/api/me');state.current_user=r.user;hideLogin();$('#passwordGate').classList.remove('hidden');return}throw e}")
+    js += """
+if($('#passwordGateForm'))$('#passwordGateForm').onsubmit=async e=>{
+  e.preventDefault();const b=formJSON(e.target);
+  if(b.new_password!==b.confirm_password){$('#passwordGateError').textContent='Die Passwörter stimmen nicht überein.';return}
+  try{await api('/api/change-password',{method:'POST',body:JSON.stringify(b)});e.target.reset();$('#passwordGate').classList.add('hidden');await load()}catch(err){$('#passwordGateError').textContent=err.message}
+};
+if($('#passwordGateLogout'))$('#passwordGateLogout').onclick=async()=>{await api('/api/logout',{method:'POST',body:'{}'});window.location.replace('/')};
+"""
+    app.write_text((ROOT/"auth_client.js").read_text()+"\n"+js)
     # Do not cache personal calendar links, invitations, or API requests.
     sw=ROOT/"public/service-worker.js"
-    sw.write_text(sw.read_text().replace("hoeckeler-shell-v55","hoeckeler-cloudflare-v55-access-2").replace("if(u.pathname.startsWith('/api/')) return;","if(u.origin!==self.location.origin || /^\\/(api|calendar|invite|cdn-cgi)\\//.test(u.pathname)) return;"))
+    sw.write_text("""const CACHE='hoeckeler-cloudflare-v55-app-auth-1';
+const SHELL=['/index.html','/style.css','/app.js','/manifest.json','/hoeckeler-logo.png'];
+self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting())));
+self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
+self.addEventListener('fetch',e=>{
+  const u=new URL(e.request.url);
+  if(e.request.method!=='GET'||u.origin!==self.location.origin||u.search)return;
+  if(e.request.mode==='navigate'&&(u.pathname==='/'||u.pathname==='/index.html')){
+    e.respondWith(fetch(e.request).catch(()=>caches.match('/index.html')));return;
+  }
+  if(SHELL.includes(u.pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(u.pathname)));
+});
+""")
     # Keep the Worker directly invoked by Access: the Static Assets router
     # does not propagate ctx.access. Bundle the unchanged public shell.
     import mimetypes
