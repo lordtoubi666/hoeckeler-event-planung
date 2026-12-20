@@ -2,7 +2,7 @@
 
 Branch: `cloudflare-native-v55-app-auth`. Worker: `hoeckeler-event-planung-auth-staging`.
 D1: `hoeckeler-event-auth-staging`. R2: `hoeckeler-event-auth-staging`.
-Never bind the existing staging or production database or bucket. Do not configure the
+Newly provisioned staging D1 UUID: `9789966c-dc0e-4309-a848-20763f7b91d5`. Never bind the existing staging or production database or bucket. Do not configure the
 production domain, change its Access policies, or enable paid services.
 
 ## Security design and limitations
@@ -22,4 +22,4 @@ production domain, change its Access policies, or enable paid services.
    `test "$WORKERS_CI_BRANCH" = cloudflare-native-v55-app-auth && python cloudflare/build.py && sed -i s/REPLACE_WITH_AUTH_STAGING_D1_ID/NEW_UUID/g cloudflare/wrangler.toml`
    Deploy command: `test "$WORKERS_CI_BRANCH" = cloudflare-native-v55-app-auth && cd cloudflare && uv run pywrangler deploy`.
 4. Test using new staging URL, no Cloudflare Access signup required, synthetic data only. Verify correct and incorrect credentials, password change, user creation from UI, invitations, role separation, logout and deactivation, R2 upload/download; review CPU metrics. Do not switch production.
-5. After acceptance, separately plan data export/import with a complete existing backup and matching R2 objects. Preserve existing account IDs, roles, legacy hashes, and data. No production changes without approval.
+5. After acceptance, separately plan data export/import with a complete existing backup and matching R2 objects. Preserve existing account IDs, roles, legacy hashes, and data. No production changes without approval. Scheduled reminders stay disabled in this isolated test until an approved relay and schedule are configured.

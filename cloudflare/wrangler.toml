@@ -5,7 +5,7 @@ compatibility_flags = ["python_workers"]
 workers_dev = true
 preview_urls = false
 # No custom-domain route until staging acceptance.
-# Serve the bundled static shell directly from the Worker to retain ctx.access.
+# Public application shell; all protected data endpoints require app sessions.
 [observability.logs]
 enabled = true
 invocation_logs = false

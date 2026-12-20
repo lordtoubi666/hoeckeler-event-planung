@@ -80,7 +80,7 @@ class Default(WorkerEntrypoint):
         except Exception:
             print("Worker request failed")
             return error(500,"Request failed")
-    async def scheduled(self,controller):
+    async def scheduled(self,controller,*args):
         if str(getattr(self.env,"ENABLE_CRON","false")).lower()!="true":return
         store=Store(self.env.DB)
         lease=await store.acquire()
