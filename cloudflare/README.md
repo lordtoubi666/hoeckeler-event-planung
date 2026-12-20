@@ -49,3 +49,6 @@ Install Node and uv. In cloudflare/ copy wrangler.toml to local-test.toml and se
 - Local Wrangler D1 schema and synthetic seed applied successfully.
 - Wrangler deployment dry-run successfully packaged the Worker (about 220 KiB uncompressed) and all six static assets; no upload occurred.
 - Full Workers local HTTP runtime could not start in the restricted execution environment because Wrangler reported `uv_interface_addresses returned Unknown system error 1`. D1/R2 runtime calls and free-tier CPU have NOT been verified. Do not use production data or switch DNS until staging acceptance.
+
+## Cloudflare staging CI
+Cloudflare Workers Builds is configured to use only `cloudflare-native-v55`, with both commands checking `WORKERS_CI_BRANCH`. The D1 staging UUID is injected into the local build configuration, never into the original archive or production settings. Preview builds and cron are disabled. The first default-branch build was canceled; this commit initiates the staging-only build. Do not enable a custom domain until acceptance.
