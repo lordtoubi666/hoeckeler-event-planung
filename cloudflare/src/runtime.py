@@ -144,17 +144,39 @@ def _claims(token,issuer,aud):
     if not isinstance(claims.get("email"),str) or not claims["email"].strip():raise AccessValidationError("jwt_email")
     return header,claims,(a+"."+b).encode("ascii"),signature
 
+# Official Cloudflare team JWKS retrieved on 2026-12-20 over HTTPS.
+# Short-lived outage fallback only. Normal requests fetch the live key set;
+# never fall back when a live key set omits the presented kid.
+_FALLBACK_JWKS_ISSUER="https://bitter-heart-2753.cloudflareaccess.com"
+_FALLBACK_JWKS_UNTIL="2026-12-21T12:00:00+00:00"
+_FALLBACK_JWKS=[
+    {"kid":"883ed1f44f8c8d8abf0a86eda404d6a6d11848e4ee4b04087ac1a56c4fb86454","kty":"RSA","alg":"RS256","e":"AQAB","n":"vLcyziuB2xn0xTwrqAOPxVjL7pUgWW7lts0scI3633LN4GBLf-47gDait-eu6my-sgdIB7EfO7p4dLh7G_luVA-0W4eKtDqMLMUitEaV48izcuq4CYk4AnnnIgKvTaT0DnEUewbeU2rYaHzvrPWja2Zy_YImmHlhSaGGY4T-bhcfGZBLsgPNo3h9H98kG1yr7V3f1wi_2Le-j0EkrcERWhQn5XVoT0Ph45F4IdAncea4U5Wi4cPiIiN6ZwhxjGcI6XnJ51g7aIvk4Xkeo72My2XQpAXqa3_ZjpZIpoltqDp0rIEt-SXPNWDVpESCB8drJ0Wvum53aIjU0DXYhv4K2Q"},
+    {"kid":"a547c2b4f9262364243123a0e4c01cf9b69668af2e4e07a83c3847142901d193","kty":"RSA","alg":"RS256","e":"AQAB","n":"qvhQGplS1tivU1oP0EmEPKMKLNzX3xTLhaijqHpHRMD_PF730ptN9ZBBe1u4rA-NdRK6BM_l5CPg-cffrbI3YMjEJzwgddrXknlHNZ-IT7O5cC4n-UDHrULeK_1CSKk72rGzDCIYt9rmtqHS4fgpcUwGdnFBuof5uaFyxp7mAZasxLf-Au1RCDi8SinK_3yyXNMPvGwUaqiCuwU_lTxdOQ1Oh7_ffF9QsSO5vHhRCH5GWWAbpaZ5cKsbIlRbqhkt09uYSDs2n5a6OnQm7GOQF1J226qpdXsd2vR8TFlAW2TOcVTh9VSRGq6Q3GAknIOp_ui01OFlLG9taJRnuX-Rxw"},
+]
+def _fallback_jwks(issuer):
+    from datetime import datetime,timezone
+    if issuer!=_FALLBACK_JWKS_ISSUER or datetime.now(timezone.utc)>=datetime.fromisoformat(_FALLBACK_JWKS_UNTIL):
+        raise AccessValidationError("jwks_fetch")
+    return {"keys":_FALLBACK_JWKS}
+
+async def _live_jwks(issuer):
+    from workers import fetch
+    response=await fetch(issuer+"/cdn-cgi/access/certs",redirect="error",headers={"Accept":"application/json"})
+    if not response.ok:raise AccessValidationError("jwks_http")
+    jwks=await response.json()
+    if not isinstance(jwks,dict) or not isinstance(jwks.get("keys"),list):
+        raise AccessValidationError("jwks_format")
+    return jwks
+
 async def _verify_rs256(issuer,kid,message,signature):
-    from js import fetch,crypto,Object,Uint8Array
+    from js import crypto,Object,Uint8Array
     from pyodide.ffi import to_js
     def obj(value):return to_js(value,dict_converter=Object.fromEntries)
-    try:
-        response=await fetch(issuer+"/cdn-cgi/access/certs",obj({"redirect":"error"}))
-        if not response.ok:raise AccessValidationError("jwks_http")
-        jwks=json.loads(str(await response.text()))
-        candidates=[k for k in jwks.get("keys",[]) if k.get("kid")==kid and k.get("kty")=="RSA" and k.get("alg","RS256")=="RS256"]
-    except AccessValidationError:raise
-    except Exception:raise AccessValidationError("jwks_fetch")
+    try: jwks=await _live_jwks(issuer)
+    except Exception:
+        jwks=_fallback_jwks(issuer)
+        print("Access verification: temporarily cached signing keys")
+    candidates=[k for k in jwks.get("keys",[]) if k.get("kid")==kid and k.get("kty")=="RSA" and k.get("alg","RS256")=="RS256"]
     if len(candidates)!=1:raise AccessValidationError("jwks_key")
     try:
         jwk={k:candidates[0][k] for k in ("kty","n","e")}

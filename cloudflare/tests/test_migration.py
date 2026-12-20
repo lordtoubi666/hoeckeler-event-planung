@@ -89,6 +89,15 @@ class TestDomain(unittest.IsolatedAsyncioTestCase):
             verify.return_value=False
             self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token()}),(None,"invalid_assertion:signature"))
         self.assertTrue(runtime.access_login_url(env).startswith(issuer+"/cdn-cgi/access/login/test.test.workers.dev?"))
+    async def test_access_fallback_scope_and_expiry(self):
+        from unittest.mock import patch
+        with self.assertRaises(runtime.AccessValidationError):
+            runtime._fallback_jwks("https://wrong.cloudflareaccess.com")
+        with patch.object(runtime,"_FALLBACK_JWKS_UNTIL","2000-01-01T00:00:00+00:00"):
+            with self.assertRaises(runtime.AccessValidationError):
+                runtime._fallback_jwks(runtime._FALLBACK_JWKS_ISSUER)
+        with patch.object(runtime,"_FALLBACK_JWKS_UNTIL","2099-01-01T00:00:00+00:00"):
+            self.assertEqual(len(runtime._fallback_jwks(runtime._FALLBACK_JWKS_ISSUER)["keys"]),2)
     async def test_documents(self):
         files={}
         async def put(e,n,p):files[runtime.key(e,n)]=p
