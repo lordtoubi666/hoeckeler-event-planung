@@ -42,6 +42,15 @@ def build():
                 state["templates"]=[]''')
     source=replace_once(source,'if u.get("role")=="employee" and not doc.get("employee_visible",False):','if u.get("role")=="employee" and (not doc.get("employee_visible",False) or ev.get("status")!="published" or ev.get("archived")):')
     source=replace_once(source,'if not data["users"]:\n        salt=secrets.token_hex(16)','if not data["users"]:\n        raise ValueError("No existing administrator: initialize D1 using the migration tool")\n        salt=secrets.token_hex(16)')
+    # Use only the verified request-local Access identity when running on staging.
+    source=replace_once(source,'        data=data or load_data(); c=SimpleCookie()',"""        data=data or load_data()
+        tx=access_context.get()
+        if tx.access_mode:
+            return next((u for u in data["users"] if u.get("id")==tx.access_user_id and u.get("active",True)),None)
+        c=SimpleCookie()""")
+    source=replace_once(source,'        if p.path=="/api/login":',"""        if access_context.get().access_mode and p.path in ("/api/login","/api/logout","/api/request-password-reset","/api/complete-password-reset","/api/change-password","/api/accept-invite"):
+            return self._json(403,{"error":"Anmeldung und Passwortverwaltung erfolgen über Cloudflare Access."})
+        if p.path=="/api/login":""")
     # Remove OS-specific infrastructure; domain logic and exports are otherwise unchanged.
     tree=ast.parse(source)
     keep_imports={"urllib.parse","http.cookies","io","xml.sax.saxutils","pathlib"}
@@ -63,7 +72,7 @@ def build():
             n.body=[m for m in n.body if not isinstance(m,ast.FunctionDef) or m.name not in {"translate_path","end_headers"}]
             result.append(n)
     prefix=ast.parse('''import json, uuid, zipfile, hashlib, hmac, base64, time, secrets
-from runtime import RequestHandler, load_data, save_data, auth_secret, login_attempts, _send_email, _send_sms, await_file_read, await_file_write, await_file_copy, defer_file_delete
+from runtime import current as access_context, RequestHandler, load_data, save_data, auth_secret, login_attempts, _send_email, _send_sms, await_file_read, await_file_write, await_file_copy, defer_file_delete
 COOKIE_SECURE=True
 MAX_EVENT_FILE_BYTES=20*1024*1024
 ''').body
@@ -92,8 +101,20 @@ MAX_EVENT_FILE_BYTES=20*1024*1024
     html=index.read_text()
     html=replace_once(html,'<div class="login-hint">Erststart: admin / ChangeMe123! &nbsp;–&nbsp; Passwort danach ändern.</div>','<div class="login-hint">Staging – nur Testdaten.</div>')
     html=replace_once(html,"v44 Employee Experience","v55 · Cloudflare Staging")
+    # Keep existing account management and data; replace the legacy password login screen.
+    start=html.index('    <p>Bitte anmelden.</p>')
+    end=html.index('    <div id="loginError"',start)
+    html=html[:start]+'    <p>Die Anmeldung erfolgt über Cloudflare Access per E-Mail.</p>\n    <p>Falls dein Konto nicht zugeordnet ist, kontaktiere den Administrator.</p>\n    <a class="primary" href="/cdn-cgi/access/logout">Mit anderer E-Mail anmelden</a>\n    <div class="login-hint">Staging – nur Testdaten.</div>\n'+html[end:]
+    # Remove password settings; authentication now belongs to Access.
+    start=html.index('<div class="panel"><div class="panel-head"><div><h3>Passwort ändern</h3>')
+    end=html.index('</form></div>',start)+len('</form></div>')
+    html=html[:start]+'<div class="panel"><h3>Anmeldung</h3><p>Cloudflare Access – E-Mail-Verifizierung.</p></div>'+html[end:]
     index.write_text(html)
+    app=ROOT/"public/app.js"
+    js=app.read_text()
+    js=replace_once(js,"if($('#logoutButton'))$('#logoutButton').onclick=async()=>{try{await api('/api/logout',{method:'POST',body:'{}'})}finally{state.current_user=null;appliedDefaultView=false;showLogin()}};","if($('#logoutButton'))$('#logoutButton').onclick=()=>{window.location.assign('/cdn-cgi/access/logout')};")
+    app.write_text(js)
     # Do not cache personal calendar links, invitations, or API requests.
     sw=ROOT/"public/service-worker.js"
-    sw.write_text(sw.read_text().replace("hoeckeler-shell-v55","hoeckeler-cloudflare-v55-1").replace("if(u.pathname.startsWith('/api/')) return;","if(u.origin!==self.location.origin || /^\\/(api|calendar|invite)\\//.test(u.pathname)) return;"))
+    sw.write_text(sw.read_text().replace("hoeckeler-shell-v55","hoeckeler-cloudflare-v55-access-2").replace("if(u.pathname.startsWith('/api/')) return;","if(u.origin!==self.location.origin || /^\\/(api|calendar|invite|cdn-cgi)\\//.test(u.pathname)) return;"))
 if __name__=="__main__":build()

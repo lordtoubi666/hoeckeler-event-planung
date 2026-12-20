@@ -1,7 +1,7 @@
 from workers import WorkerEntrypoint,Response
 from urllib.parse import urlsplit
 import json
-from runtime import Transaction,current,Conflict,StorageError
+from runtime import Transaction,current,Conflict,StorageError,verified_access_user
 from store import Store
 import domain
 
@@ -24,6 +24,8 @@ class Default(WorkerEntrypoint):
         url=urlsplit(request.url)
         path=url.path
         method=request.method.upper()
+        user_id=await verified_access_user(self.ctx,self.env)
+        if not user_id:return error(403,"Cloudflare Access identity is not assigned to an application account")
         if not path.startswith("/api/") and not path.startswith("/calendar/"):
             if method not in ("GET","HEAD"):return error(405,"method not allowed")
             if path.startswith("/invite/"):
@@ -55,7 +57,9 @@ class Default(WorkerEntrypoint):
             try:
                 data=await store.load()
                 before=json.dumps(data,sort_keys=True)
-                tx=Transaction(self.env,domain._ensure_keys(data),s,dirty=before!=json.dumps(data,sort_keys=True))
+                tx=Transaction(self.env,domain._ensure_keys(data),s,dirty=before!=json.dumps(data,sort_keys=True),access_user_id=user_id,access_mode=True)
+                if not any(u.get("id")==user_id and u.get("active",True) for u in tx.data.get("users",[])):
+                    return error(403,"Application account is not active")
                 context=current.set(tx)
                 handler=domain.Handler(path+("?" + url.query if url.query else ""),headers,body,request.headers.get("CF-Connecting-IP") or "unknown")
                 await getattr(handler,"do_"+method)()

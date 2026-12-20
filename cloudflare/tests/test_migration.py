@@ -49,6 +49,24 @@ class TestDomain(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.status,200)
         with zipfile.ZipFile(BytesIO(h.wfile.getvalue())) as z:self.assertIn("xl/worksheets/sheet1.xml",z.namelist())
         self.assertEqual((await self.req("GET","/api/state",role=None)).status,401)
+    async def test_verified_access_mapping_and_roles(self):
+        class Access:
+            async def getIdentity(self): return types.SimpleNamespace(email="ADMIN@example.test")
+        env=types.SimpleNamespace(ACCESS_USERS='{"admin@example.test":"usr_a"}')
+        self.assertEqual(await runtime.verified_access_user(types.SimpleNamespace(access=Access()),env),"usr_a")
+        self.assertIsNone(await runtime.verified_access_user(types.SimpleNamespace(),env))
+        self.assertIsNone(await runtime.verified_access_user(types.SimpleNamespace(access=Access()),types.SimpleNamespace(ACCESS_USERS='{}')))
+        self.tx.access_mode=True
+        self.tx.access_user_id="usr_b"
+        self.assertEqual((await self.req("POST","/api/events",{"name":"Denied"},"admin")).status,403)
+        self.assertEqual(json.loads((await self.req("GET","/api/me",role="admin")).wfile.getvalue())["user"]["id"],"usr_b")
+        self.tx.access_user_id="usr_a"
+        self.assertEqual((await self.req("POST","/api/login",{"username":"admin","password":"anything"})).status,403)
+        self.assertEqual((await self.req("GET","/api/me",role=None)).status,200)
+        self.data["users"][0]["active"]=False
+        self.assertEqual((await self.req("GET","/api/me",role="admin")).status,401)
+        self.tx.access_user_id=None
+        self.assertEqual((await self.req("GET","/api/me",role="admin")).status,401)
     async def test_documents(self):
         files={}
         async def put(e,n,p):files[runtime.key(e,n)]=p

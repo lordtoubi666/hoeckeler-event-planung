@@ -17,6 +17,8 @@ class Transaction:
     secret: str
     dirty: bool = False
     deletes: list = field(default_factory=list)
+    access_user_id: str | None = None
+    access_mode: bool = False
 
 def load_data(): return current.get().data
 def save_data(value):
@@ -98,3 +100,22 @@ async def _post_json(endpoint,token,payload):
         response=await fetch(endpoint,opts)
         return (True,"") if response.ok else (False,f"relay HTTP {response.status}")
     except Exception:return False,"relay request failed"
+
+async def verified_access_user(ctx, env):
+    """Only trust the identity returned by the Workers Access runtime.
+    An absent/invalid mapping or missing Access context fails closed."""
+    try:
+        access = getattr(ctx, "access", None)
+        if not access:
+            return None
+        identity = await access.getIdentity()
+        email = str(getattr(identity, "email", "") or "").strip().casefold()
+        if not email:
+            return None
+        mapping = json.loads(str(env.ACCESS_USERS))
+        matches = [v for k, v in mapping.items() if k.strip().casefold() == email]
+        if len(matches) != 1 or not isinstance(matches[0], str) or not matches[0]:
+            return None
+        return matches[0]
+    except Exception:
+        return None
