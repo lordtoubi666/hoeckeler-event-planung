@@ -1,0 +1,92 @@
+import asyncio, base64, hashlib, json, sqlite3, sys, tempfile, types, unittest, zipfile
+from pathlib import Path
+from io import BytesIO
+ROOT=Path(__file__).resolve().parents[1]
+sys.path[:0]=[str(ROOT),str(ROOT/"src")]
+from build import build
+build()
+import domain,runtime,store
+from prepare_import import prepare
+
+def fixture():
+    salt="0123456789abcdef"*2
+    return domain._ensure_keys({"users":[{"id":"usr_a","username":"admin","role":"admin","active":True,"salt":salt,"password_hash":domain._hash_password("Test-password-very-long",salt),"password_iterations":600000},{"id":"usr_b","username":"employee","role":"employee","active":True,"person_id":"per_b"}],"people":[{"id":"per_b","name":"Test"}]})
+
+class TestDomain(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.data=fixture()
+        self.tx=runtime.Transaction(types.SimpleNamespace(),self.data,"fixture-secret"*4)
+        self.context=runtime.current.set(self.tx)
+        self.cookie=""
+    async def asyncTearDown(self):runtime.current.reset(self.context)
+    async def req(self,method,path,body=None,role="admin"):
+        if role:
+            user="usr_a" if role=="admin" else "usr_b"
+            cookie="hes_session="+domain._sign({"uid":user,"exp":9999999999})
+        else:cookie=""
+        b=json.dumps(body or {}).encode()
+        h=domain.Handler(path,{"Cookie":cookie,"Content-Length":str(len(b)),"Host":"staging.example","X-Forwarded-Proto":"https"},b,"test")
+        await getattr(h,"do_"+method)()
+        return h
+    async def test_login_legacy_hash(self):
+        h=await self.req("POST","/api/login",{"username":"admin","password":"Test-password-very-long"},None)
+        self.assertEqual(h.status,200);self.assertIn("Secure",h.response_headers["Set-Cookie"])
+        for _ in range(5):
+            h=await self.req("POST","/api/login",{"username":"admin","password":"no"},None)
+            self.assertEqual(h.status,401)
+        self.assertEqual((await self.req("POST","/api/login",{"username":"admin","password":"no"},None)).status,429)
+    async def test_event_and_access(self):
+        body={"name":"Test Event","start_date":"2027-02-01","end_date":"2027-02-01"}
+        self.assertEqual((await self.req("POST","/api/events",body,"employee")).status,403)
+        h=await self.req("POST","/api/events",body)
+        self.assertEqual(h.status,201);self.assertTrue(self.tx.dirty)
+        self.assertEqual(len(self.data["events"]),1)
+        self.data["settings"]["smtp_password"]="private"
+        h=await self.req("GET","/api/state",role="employee")
+        data=json.loads(h.wfile.getvalue());self.assertEqual(data["events"],[])
+        self.assertNotIn("smtp_password",data["settings"])
+        h=await self.req("GET","/api/export.xlsx")
+        self.assertEqual(h.status,200)
+        with zipfile.ZipFile(BytesIO(h.wfile.getvalue())) as z:self.assertIn("xl/worksheets/sheet1.xml",z.namelist())
+        self.assertEqual((await self.req("GET","/api/state",role=None)).status,401)
+    async def test_documents(self):
+        files={}
+        async def put(e,n,p):files[runtime.key(e,n)]=p
+        async def get(e,n):return files.get(runtime.key(e,n))
+        from unittest.mock import patch
+        self.data["events"].append({"id":"evt_test","name":"Test","status":"published","documents":[]})
+        with patch.object(domain,"await_file_write",put),patch.object(domain,"await_file_read",get):
+            h=await self.req("POST","/api/event-documents",{"event_id":"evt_test","mime_type":"application/pdf","name":"test.pdf","content_base64":base64.b64encode(b"%PDF-fixture").decode(),"employee_visible":False})
+            self.assertEqual(h.status,201);d=json.loads(h.wfile.getvalue())
+            url="/api/event-documents/evt_test/"+d["id"]
+            self.assertEqual((await self.req("GET",url,role="employee")).status,403)
+            download=await self.req("GET",url)
+            self.assertEqual(download.wfile.getvalue(),b"%PDF-fixture")
+            self.assertEqual((await self.req("DELETE","/api/event-documents/"+d["id"])).status,200)
+            self.assertEqual(len(self.tx.deletes),1)
+
+class TestImport(unittest.TestCase):
+    def test_backup_exact_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);data=fixture()
+            data["unknown_future_field"]={"test":"O'Neil 🐱"}
+            backup=root/"backup.json";backup.write_text(json.dumps(data))
+            prepare(backup,root/"uploads",root/"import")
+            db=sqlite3.connect(":memory:")
+            db.executescript((ROOT/"migrations/0001_state.sql").read_text())
+            sql=(root/"import/seed.sql").read_text()
+            db.executescript(sql)
+            self.assertEqual(json.loads("".join(r[0] for r in db.execute("SELECT payload FROM state_chunks ORDER BY seq"))),data)
+            with self.assertRaises(sqlite3.IntegrityError):db.executescript(sql)
+            self.assertEqual(json.loads("".join(r[0] for r in db.execute("SELECT payload FROM state_chunks ORDER BY seq"))),data)
+    def test_missing_file_blocks(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);data=fixture()
+            data["events"]=[{"id":"evt_a","documents":[{"stored_name":"a.pdf","size":5}]}]
+            b=root/"backup.json";b.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):prepare(b,root/"uploads",root/"import")
+            self.assertFalse((root/"import").exists())
+    def test_chunk_roundtrip(self):
+        data={"a":"ä"*300000}
+        self.assertEqual(json.loads("".join(store.encode_chunks(data))),data)
+if __name__=="__main__":unittest.main()
