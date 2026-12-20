@@ -1,0 +1,15 @@
+/src/domain.py
+/public/
+/.wrangler/
+/.venv/
+/.dev.vars
+/*.sql
+/*.json
+/__pycache__/
+**/__pycache__/
+/.venv-workers/
+/python_modules/
+/node_modules/
+/.wrangler/
+/local-test.toml
+/pylock.toml
