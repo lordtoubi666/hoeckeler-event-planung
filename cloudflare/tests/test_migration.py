@@ -89,15 +89,16 @@ class TestDomain(unittest.IsolatedAsyncioTestCase):
             verify.return_value=False
             self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token()}),(None,"invalid_assertion:signature"))
         self.assertTrue(runtime.access_login_url(env).startswith(issuer+"/cdn-cgi/access/login/test.test.workers.dev?"))
-    async def test_access_fallback_scope_and_expiry(self):
-        from unittest.mock import patch
-        with self.assertRaises(runtime.AccessValidationError):
-            runtime._fallback_jwks("https://wrong.cloudflareaccess.com")
-        with patch.object(runtime,"_FALLBACK_JWKS_UNTIL","2000-01-01T00:00:00+00:00"):
-            with self.assertRaises(runtime.AccessValidationError):
-                runtime._fallback_jwks(runtime._FALLBACK_JWKS_ISSUER)
-        with patch.object(runtime,"_FALLBACK_JWKS_UNTIL","2099-01-01T00:00:00+00:00"):
-            self.assertEqual(len(runtime._fallback_jwks(runtime._FALLBACK_JWKS_ISSUER)["keys"]),2)
+    async def test_access_fails_closed_when_rotating_keys_unavailable(self):
+        import time
+        from unittest.mock import AsyncMock, patch
+        issuer="https://test.cloudflareaccess.com"; aud="a"*64
+        env=types.SimpleNamespace(ACCESS_ISSUER=issuer,ACCESS_AUD=aud,ACCESS_HOST="test.test.workers.dev",ACCESS_USERS='{"admin@example.test":"usr_a"}')
+        def encoded(x):return base64.urlsafe_b64encode(json.dumps(x).encode()).decode().rstrip("=")
+        token=encoded({"alg":"RS256","kid":"rotating"})+"."+encoded({"iss":issuer,"aud":[aud],"type":"app","iat":int(time.time())-10,"exp":int(time.time())+600,"email":"admin@example.test"})+".c2ln"
+        with patch.object(runtime,"_verify_rs256",new=AsyncMock(side_effect=runtime.AccessValidationError("jwks_network"))):
+            self.assertEqual(await runtime.access_account(types.SimpleNamespace(),env,{"Cf-Access-Jwt-Assertion":token}),(None,"invalid_assertion:jwks_network"))
+        self.assertFalse(hasattr(runtime,"_FALLBACK_JWKS"))
     async def test_documents(self):
         files={}
         async def put(e,n,p):files[runtime.key(e,n)]=p
