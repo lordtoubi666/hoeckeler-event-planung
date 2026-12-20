@@ -1,7 +1,7 @@
 from workers import WorkerEntrypoint,Response
 from urllib.parse import urlsplit
 import json
-from runtime import Transaction,current,Conflict,StorageError,verified_access_user
+from runtime import Transaction,current,Conflict,StorageError,access_account,access_login_url
 from store import Store
 import domain
 
@@ -24,8 +24,15 @@ class Default(WorkerEntrypoint):
         url=urlsplit(request.url)
         path=url.path
         method=request.method.upper()
-        user_id=await verified_access_user(self.ctx,self.env)
-        if not user_id:return error(403,"Cloudflare Access identity is not assigned to an application account")
+        user_id,auth_status=await access_account(self.ctx,self.env,request.headers)
+        if not user_id:
+            if auth_status in ("no_assertion","invalid_assertion") and path=="/" and method=="GET":
+                # An explicit sign-in link avoids loops when the edge callback does not deliver a token.
+                try:login=access_login_url(self.env)
+                except ValueError:return error(503,"Access configuration unavailable")
+                from html import escape
+                return Response('<!doctype html><html lang="de"><meta charset="utf-8"><title>Höckeler Anmeldung</title><h1>Cloudflare-Anmeldung erforderlich</h1><p>Die Anwendung hat noch keine gültige Access-Identität erhalten.</p><a href="'+escape(login,quote=True)+'">Per E-Mail anmelden</a></html>',status=401,headers={**SECURITY,"Content-Type":"text/html; charset=utf-8"})
+            return error(403,{"no_assertion":"Cloudflare Access assertion missing","invalid_assertion":"Cloudflare Access assertion invalid","unmapped":"Cloudflare Access identity is not assigned to an application account","mapping_unavailable":"Access account mapping unavailable","configuration_missing":"Access configuration unavailable"}.get(auth_status,"Access denied"))
         if not path.startswith("/api/") and not path.startswith("/calendar/"):
             if method not in ("GET","HEAD"):return error(405,"method not allowed")
             if path.startswith("/invite/"):

@@ -5,6 +5,10 @@ compatibility_flags = ["python_workers"]
 workers_dev = true
 preview_urls = false
 # No custom-domain route until staging acceptance.
+[vars]
+ACCESS_ISSUER = "https://bitter-heart-2753.cloudflareaccess.com"
+ACCESS_AUD = "bd3c811575ae3d8938249a9194e3cfb4000b5893214bc843219a29bd51eb0059"
+ACCESS_HOST = "hoeckeler-event-planung-staging.tobias-loosli.workers.dev"
 [assets]
 directory = "./public"
 binding = "ASSETS"
@@ -17,6 +21,5 @@ migrations_dir = "migrations"
 [[r2_buckets]]
 binding = "DOCUMENTS"
 bucket_name = "hoeckeler-event-staging"
-jurisdiction = "eu"
 [triggers]
-crons = [] # Keep staging cron disabled during synthetic testing.
+crons = ["0 * * * *"]

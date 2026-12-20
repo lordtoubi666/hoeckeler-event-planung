@@ -101,21 +101,85 @@ async def _post_json(endpoint,token,payload):
         return (True,"") if response.ok else (False,f"relay HTTP {response.status}")
     except Exception:return False,"relay request failed"
 
-async def verified_access_user(ctx, env):
-    """Only trust the identity returned by the Workers Access runtime.
-    An absent/invalid mapping or missing Access context fails closed."""
+# Access assertion fallback: use Cloudflare's rotating public keys, never email headers.
+def _b64url(value):
+    import base64
+    if not re.fullmatch(r"[A-Za-z0-9_-]+",value):raise ValueError("invalid JWT base64")
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+def access_config(env):
+    issuer=str(getattr(env,"ACCESS_ISSUER","") or "").rstrip("/")
+    aud=str(getattr(env,"ACCESS_AUD","") or "")
+    host=str(getattr(env,"ACCESS_HOST","") or "")
+    if not re.fullmatch(r"https://[a-z0-9-]+\.cloudflareaccess\.com",issuer) or not re.fullmatch(r"[0-9a-f]{64}",aud) or not re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev",host):
+        raise ValueError("invalid Access settings")
+    return issuer,aud,host
+
+def access_login_url(env):
+    from urllib.parse import urlencode
+    issuer,aud,host=access_config(env)
+    return issuer+"/cdn-cgi/access/login/"+host+"?"+urlencode({"kid":aud,"redirect_url":"/?access_return=1"})
+
+def _claims(token,issuer,aud):
+    if not isinstance(token,str) or len(token)>16384:raise ValueError("invalid JWT")
+    a,b,c=token.split(".")
+    header=json.loads(_b64url(a)); claims=json.loads(_b64url(b))
+    if header.get("alg")!="RS256" or not isinstance(header.get("kid"),str):raise ValueError("invalid JWT header")
+    now=time.time()
+    audiences=claims.get("aud")
+    if (claims.get("iss")!=issuer or not isinstance(audiences,list) or aud not in audiences
+        or type(claims.get("exp")) not in (int,float) or not now<claims["exp"]
+        or type(claims.get("iat")) not in (int,float) or claims["iat"]>now+60
+        or ("nbf" in claims and (type(claims["nbf"]) not in (int,float) or not claims["nbf"]<=now))
+        or claims.get("type")!="app" or not isinstance(claims.get("email"),str) or not claims["email"].strip()):
+        raise ValueError("invalid JWT claims")
+    return header,claims,(a+"."+b).encode("ascii"),_b64url(c)
+
+async def _verify_rs256(issuer,kid,message,signature):
+    from js import fetch,crypto,Object
+    from pyodide.ffi import to_js
+    def obj(value):return to_js(value,dict_converter=Object.fromEntries)
+    response=await fetch(issuer+"/cdn-cgi/access/certs",obj({"redirect":"error"}))
+    if not response.ok:return False
+    jwks=json.loads(str(await response.text()))
+    candidates=[k for k in jwks.get("keys",[]) if k.get("kid")==kid and k.get("kty")=="RSA" and k.get("alg","RS256")=="RS256"]
+    if len(candidates)!=1:return False
+    key=await crypto.subtle.importKey("jwk",obj(candidates[0]),obj({"name":"RSASSA-PKCS1-v1_5","hash":"SHA-256"}),False,to_js(["verify"]))
+    return bool(await crypto.subtle.verify("RSASSA-PKCS1-v1_5",key,to_js(signature),to_js(message)))
+
+async def verified_access_identity(ctx,env,headers=None):
+    """Return verified email and a non-sensitive diagnostic status."""
+    try:issuer,aud,_=access_config(env)
+    except Exception:return None,"configuration_missing"
     try:
-        access = getattr(ctx, "access", None)
-        if not access:
-            return None
-        identity = await access.getIdentity()
-        email = str(getattr(identity, "email", "") or "").strip().casefold()
-        if not email:
-            return None
-        mapping = json.loads(str(env.ACCESS_USERS))
-        matches = [v for k, v in mapping.items() if k.strip().casefold() == email]
-        if len(matches) != 1 or not isinstance(matches[0], str) or not matches[0]:
-            return None
-        return matches[0]
-    except Exception:
-        return None
+        access=getattr(ctx,"access",None)
+        if access and str(access.aud)==aud:
+            identity=await access.getIdentity()
+            email=str(getattr(identity,"email","") or "").strip().casefold()
+            if email:return email,"verified"
+    except Exception:pass
+    if headers is None:return None,"no_assertion"
+    try:
+        token=headers.get("Cf-Access-Jwt-Assertion") or ""
+        if not token:
+            from http.cookies import SimpleCookie
+            cookies=SimpleCookie();cookies.load(headers.get("Cookie") or "")
+            if "CF_Authorization" in cookies:token=cookies["CF_Authorization"].value
+        if not token:return None,"no_assertion"
+        header,claims,message,signature=_claims(token,issuer,aud)
+        if not await _verify_rs256(issuer,header["kid"],message,signature):return None,"invalid_assertion"
+        return claims["email"].strip().casefold(),"verified"
+    except Exception:return None,"invalid_assertion"
+
+async def access_account(ctx,env,headers=None):
+    email,status=await verified_access_identity(ctx,env,headers)
+    if not email:return None,status
+    try:
+        mapping=json.loads(str(env.ACCESS_USERS))
+        matches=[v for k,v in mapping.items() if k.strip().casefold()==email]
+        if len(matches)==1 and isinstance(matches[0],str) and matches[0]:return matches[0],"verified"
+        return None,"unmapped"
+    except Exception:return None,"mapping_unavailable"
+
+async def verified_access_user(ctx,env,headers=None):
+    return (await access_account(ctx,env,headers))[0]

@@ -51,11 +51,12 @@ class TestDomain(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.req("GET","/api/state",role=None)).status,401)
     async def test_verified_access_mapping_and_roles(self):
         class Access:
+            aud="a"*64
             async def getIdentity(self): return types.SimpleNamespace(email="ADMIN@example.test")
-        env=types.SimpleNamespace(ACCESS_USERS='{"admin@example.test":"usr_a"}')
+        env=types.SimpleNamespace(ACCESS_USERS='{"admin@example.test":"usr_a"}',ACCESS_ISSUER="https://test.cloudflareaccess.com",ACCESS_AUD="a"*64,ACCESS_HOST="test.test.workers.dev")
         self.assertEqual(await runtime.verified_access_user(types.SimpleNamespace(access=Access()),env),"usr_a")
         self.assertIsNone(await runtime.verified_access_user(types.SimpleNamespace(),env))
-        self.assertIsNone(await runtime.verified_access_user(types.SimpleNamespace(access=Access()),types.SimpleNamespace(ACCESS_USERS='{}')))
+        self.assertIsNone(await runtime.verified_access_user(types.SimpleNamespace(access=Access()),types.SimpleNamespace(**{**vars(env),"ACCESS_USERS":'{}'})))
         self.tx.access_mode=True
         self.tx.access_user_id="usr_b"
         self.assertEqual((await self.req("POST","/api/events",{"name":"Denied"},"admin")).status,403)
@@ -67,6 +68,27 @@ class TestDomain(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.req("GET","/api/me",role="admin")).status,401)
         self.tx.access_user_id=None
         self.assertEqual((await self.req("GET","/api/me",role="admin")).status,401)
+    async def test_access_assertion_validation(self):
+        import time
+        from unittest.mock import AsyncMock, patch
+        issuer="https://test.cloudflareaccess.com"; aud="a"*64
+        env=types.SimpleNamespace(ACCESS_ISSUER=issuer,ACCESS_AUD=aud,ACCESS_HOST="test.test.workers.dev",ACCESS_USERS='{"admin@example.test":"usr_a"}')
+        def encoded(x):return base64.urlsafe_b64encode(json.dumps(x).encode()).decode().rstrip("=")
+        claims={"iss":issuer,"aud":[aud],"type":"app","iat":int(time.time())-10,"exp":int(time.time())+600,"email":"admin@example.test"}
+        def token(extra=None,header=None):
+            return encoded(header or {"alg":"RS256","kid":"test"})+"."+encoded({**claims,**(extra or {})})+".c2ln"
+        ctx=types.SimpleNamespace()
+        with patch.object(runtime,"_verify_rs256",new=AsyncMock(return_value=True)) as verify:
+            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token()}),("usr_a","verified"))
+            self.assertEqual(await runtime.access_account(ctx,env,{"Cookie":"CF_Authorization="+token()}),("usr_a","verified"))
+            for extra in ({"aud":["b"*64]},{"iss":"https://wrong.cloudflareaccess.com"},{"exp":0},{"type":"identity"},{"email":""},{"iat":int(time.time())+3600}):
+                self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token(extra)}),(None,"invalid_assertion"))
+            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token(header={"alg":"none","kid":"test"})}),(None,"invalid_assertion"))
+            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Authenticated-User-Email":"admin@example.test"}),(None,"no_assertion"))
+            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token({"email":"outsider@example.test"})}),(None,"unmapped"))
+            verify.return_value=False
+            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token()}),(None,"invalid_assertion"))
+        self.assertTrue(runtime.access_login_url(env).startswith(issuer+"/cdn-cgi/access/login/test.test.workers.dev?"))
     async def test_documents(self):
         files={}
         async def put(e,n,p):files[runtime.key(e,n)]=p
