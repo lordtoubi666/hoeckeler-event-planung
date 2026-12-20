@@ -87,6 +87,12 @@ MAX_EVENT_FILE_BYTES=20*1024*1024
     content=ast.unparse(out)+"\n"
     compile(content,"domain.py","exec")
     (ROOT/"src/domain.py").write_text(content)
+    # The original local bootstrap account is deliberately disabled on Workers.
+    index=ROOT/"public/index.html"
+    html=index.read_text()
+    html=replace_once(html,'<div class="login-hint">Erststart: admin / ChangeMe123! &nbsp;–&nbsp; Passwort danach ändern.</div>','<div class="login-hint">Staging – nur Testdaten.</div>')
+    html=replace_once(html,"v44 Employee Experience","v55 · Cloudflare Staging")
+    index.write_text(html)
     # Do not cache personal calendar links, invitations, or API requests.
     sw=ROOT/"public/service-worker.js"
     sw.write_text(sw.read_text().replace("hoeckeler-shell-v55","hoeckeler-cloudflare-v55-1").replace("if(u.pathname.startsWith('/api/')) return;","if(u.origin!==self.location.origin || /^\\/(api|calendar|invite)\\//.test(u.pathname)) return;"))
