@@ -17,5 +17,6 @@ migrations_dir = "migrations"
 [[r2_buckets]]
 binding = "DOCUMENTS"
 bucket_name = "hoeckeler-event-staging"
+jurisdiction = "eu"
 [triggers]
-crons = ["0 * * * *"]
+crons = [] # Keep staging cron disabled during synthetic testing.
