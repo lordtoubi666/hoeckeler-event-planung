@@ -117,4 +117,15 @@ MAX_EVENT_FILE_BYTES=20*1024*1024
     # Do not cache personal calendar links, invitations, or API requests.
     sw=ROOT/"public/service-worker.js"
     sw.write_text(sw.read_text().replace("hoeckeler-shell-v55","hoeckeler-cloudflare-v55-access-2").replace("if(u.pathname.startsWith('/api/')) return;","if(u.origin!==self.location.origin || /^\\/(api|calendar|invite|cdn-cgi)\\//.test(u.pathname)) return;"))
+    # Keep the Worker directly invoked by Access: the Static Assets router
+    # does not propagate ctx.access. Bundle the unchanged public shell.
+    import mimetypes
+    asset_types={"manifest.json":"application/manifest+json","app.js":"application/javascript","service-worker.js":"application/javascript"}
+    assets={}
+    for file in sorted((ROOT/"public").iterdir()):
+        if file.is_file():
+            mime=asset_types.get(file.name) or mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+            if mime.startswith("text/") or mime=="application/javascript":mime+="; charset=utf-8"
+            assets["/"+file.name]=(mime,file.read_bytes())
+    (ROOT/"src/bundled_assets.py").write_text("ASSETS = "+repr(assets)+"\n")
 if __name__=="__main__":build()

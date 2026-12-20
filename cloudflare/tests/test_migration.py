@@ -115,6 +115,15 @@ class TestDomain(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.req("DELETE","/api/event-documents/"+d["id"])).status,200)
             self.assertEqual(len(self.tx.deletes),1)
 
+class TestStaticShell(unittest.TestCase):
+    def test_bundled_assets_identical_to_reviewed_public_files(self):
+        from bundled_assets import ASSETS
+        self.assertEqual(set(ASSETS),{"/"+p.name for p in (ROOT/"public").iterdir() if p.is_file()})
+        for path,(mime,payload) in ASSETS.items():
+            self.assertEqual(payload,(ROOT/"public"/path[1:]).read_bytes())
+            self.assertTrue(mime)
+        self.assertNotIn("[assets]",(ROOT/"wrangler.toml").read_text())
+
 class TestImport(unittest.TestCase):
     def test_backup_exact_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as t:

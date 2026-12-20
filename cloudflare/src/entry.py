@@ -4,6 +4,7 @@ import json
 from runtime import Transaction,current,Conflict,StorageError,access_account,access_login_url
 from store import Store
 import domain
+from bundled_assets import ASSETS
 
 SECURITY={
     "Cache-Control":"no-store",
@@ -36,10 +37,11 @@ class Default(WorkerEntrypoint):
             return error(403,{"no_assertion":"Cloudflare Access assertion missing","invalid_assertion":"Cloudflare Access assertion invalid","unmapped":"Cloudflare Access identity is not assigned to an application account","mapping_unavailable":"Access account mapping unavailable","configuration_missing":"Access configuration unavailable"}.get(auth_status,"Access denied"))
         if not path.startswith("/api/") and not path.startswith("/calendar/"):
             if method not in ("GET","HEAD"):return error(405,"method not allowed")
-            if path.startswith("/invite/"):
-                from workers import Request
-                return await self.env.ASSETS.fetch(Request(url.scheme+"://"+url.netloc+"/index.html"))
-            return await self.env.ASSETS.fetch(request)
+            asset_path="/index.html" if path=="/" or path.startswith("/invite/") else path
+            asset=ASSETS.get(asset_path)
+            if asset is None:return error(404,"Not found")
+            mime,payload=asset
+            return Response(payload if method=="GET" else None,status=200,headers={**SECURITY,"Content-Type":mime})
         if method not in ("GET","POST","PATCH","DELETE"):return error(405,"method not allowed")
         if method!="GET":
             origin=request.headers.get("Origin")

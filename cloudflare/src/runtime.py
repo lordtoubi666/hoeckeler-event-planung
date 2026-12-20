@@ -191,7 +191,9 @@ async def verified_access_identity(ctx,env,headers=None):
         if access and str(access.aud)==aud:
             identity=await access.getIdentity()
             email=str(getattr(identity,"email","") or "").strip().casefold()
-            if email:return email,"verified"
+            if email:
+                print("Access verification: native edge identity")
+                return email,"verified"
     except Exception:pass
     if headers is None:return None,"no_assertion"
     try:

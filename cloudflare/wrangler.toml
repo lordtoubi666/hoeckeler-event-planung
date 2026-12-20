@@ -9,10 +9,10 @@ preview_urls = false
 ACCESS_ISSUER = "https://bitter-heart-2753.cloudflareaccess.com"
 ACCESS_AUD = "bd3c811575ae3d8938249a9194e3cfb4000b5893214bc843219a29bd51eb0059"
 ACCESS_HOST = "hoeckeler-event-planung-staging.tobias-loosli.workers.dev"
-[assets]
-directory = "./public"
-binding = "ASSETS"
-run_worker_first = true
+# Serve the bundled static shell directly from the Worker to retain ctx.access.
+[observability.logs]
+enabled = true
+invocation_logs = false
 [[d1_databases]]
 binding = "DB"
 database_name = "hoeckeler-event-staging"
