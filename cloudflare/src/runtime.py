@@ -120,32 +120,49 @@ def access_login_url(env):
     issuer,aud,host=access_config(env)
     return issuer+"/cdn-cgi/access/login/"+host+"?"+urlencode({"kid":aud,"redirect_url":"/?access_return=1"})
 
+class AccessValidationError(ValueError):
+    def __init__(self,reason):
+        self.reason=reason
+        super().__init__(reason)
+
 def _claims(token,issuer,aud):
-    if not isinstance(token,str) or len(token)>16384:raise ValueError("invalid JWT")
-    a,b,c=token.split(".")
-    header=json.loads(_b64url(a)); claims=json.loads(_b64url(b))
-    if header.get("alg")!="RS256" or not isinstance(header.get("kid"),str):raise ValueError("invalid JWT header")
+    try:
+        if not isinstance(token,str) or len(token)>16384:raise ValueError()
+        a,b,c=token.split(".")
+        header=json.loads(_b64url(a)); claims=json.loads(_b64url(b))
+        signature=_b64url(c)
+    except Exception:raise AccessValidationError("jwt_format")
+    if header.get("alg")!="RS256" or not isinstance(header.get("kid"),str):raise AccessValidationError("jwt_algorithm")
     now=time.time()
     audiences=claims.get("aud")
-    if (claims.get("iss")!=issuer or not isinstance(audiences,list) or aud not in audiences
-        or type(claims.get("exp")) not in (int,float) or not now<claims["exp"]
-        or type(claims.get("iat")) not in (int,float) or claims["iat"]>now+60
-        or ("nbf" in claims and (type(claims["nbf"]) not in (int,float) or not claims["nbf"]<=now))
-        or claims.get("type")!="app" or not isinstance(claims.get("email"),str) or not claims["email"].strip()):
-        raise ValueError("invalid JWT claims")
-    return header,claims,(a+"."+b).encode("ascii"),_b64url(c)
+    if claims.get("iss")!=issuer:raise AccessValidationError("jwt_issuer")
+    if not isinstance(audiences,list) or aud not in audiences:raise AccessValidationError("jwt_audience")
+    if type(claims.get("exp")) not in (int,float) or not now<claims["exp"]:raise AccessValidationError("jwt_expired")
+    if type(claims.get("iat")) not in (int,float) or not claims["iat"]<=now+60:raise AccessValidationError("jwt_issued_at")
+    if "nbf" in claims and (type(claims["nbf"]) not in (int,float) or not claims["nbf"]<=now):raise AccessValidationError("jwt_not_before")
+    if claims.get("type")!="app":raise AccessValidationError("jwt_type")
+    if not isinstance(claims.get("email"),str) or not claims["email"].strip():raise AccessValidationError("jwt_email")
+    return header,claims,(a+"."+b).encode("ascii"),signature
 
 async def _verify_rs256(issuer,kid,message,signature):
-    from js import fetch,crypto,Object
+    from js import fetch,crypto,Object,Uint8Array
     from pyodide.ffi import to_js
     def obj(value):return to_js(value,dict_converter=Object.fromEntries)
-    response=await fetch(issuer+"/cdn-cgi/access/certs",obj({"redirect":"error"}))
-    if not response.ok:return False
-    jwks=json.loads(str(await response.text()))
-    candidates=[k for k in jwks.get("keys",[]) if k.get("kid")==kid and k.get("kty")=="RSA" and k.get("alg","RS256")=="RS256"]
-    if len(candidates)!=1:return False
-    key=await crypto.subtle.importKey("jwk",obj(candidates[0]),obj({"name":"RSASSA-PKCS1-v1_5","hash":"SHA-256"}),False,to_js(["verify"]))
-    return bool(await crypto.subtle.verify("RSASSA-PKCS1-v1_5",key,to_js(signature),to_js(message)))
+    try:
+        response=await fetch(issuer+"/cdn-cgi/access/certs",obj({"redirect":"error"}))
+        if not response.ok:raise AccessValidationError("jwks_http")
+        jwks=json.loads(str(await response.text()))
+        candidates=[k for k in jwks.get("keys",[]) if k.get("kid")==kid and k.get("kty")=="RSA" and k.get("alg","RS256")=="RS256"]
+    except AccessValidationError:raise
+    except Exception:raise AccessValidationError("jwks_fetch")
+    if len(candidates)!=1:raise AccessValidationError("jwks_key")
+    try:
+        jwk={k:candidates[0][k] for k in ("kty","n","e")}
+        key=await crypto.subtle.importKey("jwk",obj(jwk),obj({"name":"RSASSA-PKCS1-v1_5","hash":"SHA-256"}),False,to_js(["verify"]))
+    except Exception:raise AccessValidationError("crypto_import")
+    try:
+        return bool(await crypto.subtle.verify("RSASSA-PKCS1-v1_5",key,Uint8Array.new(to_js(list(signature))),Uint8Array.new(to_js(list(message)))))
+    except Exception:raise AccessValidationError("crypto_verify")
 
 async def verified_access_identity(ctx,env,headers=None):
     """Return verified email and a non-sensitive diagnostic status."""
@@ -167,9 +184,10 @@ async def verified_access_identity(ctx,env,headers=None):
             if "CF_Authorization" in cookies:token=cookies["CF_Authorization"].value
         if not token:return None,"no_assertion"
         header,claims,message,signature=_claims(token,issuer,aud)
-        if not await _verify_rs256(issuer,header["kid"],message,signature):return None,"invalid_assertion"
+        if not await _verify_rs256(issuer,header["kid"],message,signature):return None,"invalid_assertion:signature"
         return claims["email"].strip().casefold(),"verified"
-    except Exception:return None,"invalid_assertion"
+    except AccessValidationError as failure:return None,"invalid_assertion:"+failure.reason
+    except Exception:return None,"invalid_assertion:unexpected"
 
 async def access_account(ctx,env,headers=None):
     email,status=await verified_access_identity(ctx,env,headers)

@@ -82,12 +82,12 @@ class TestDomain(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token()}),("usr_a","verified"))
             self.assertEqual(await runtime.access_account(ctx,env,{"Cookie":"CF_Authorization="+token()}),("usr_a","verified"))
             for extra in ({"aud":["b"*64]},{"iss":"https://wrong.cloudflareaccess.com"},{"exp":0},{"type":"identity"},{"email":""},{"iat":int(time.time())+3600}):
-                self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token(extra)}),(None,"invalid_assertion"))
-            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token(header={"alg":"none","kid":"test"})}),(None,"invalid_assertion"))
+                self.assertTrue((await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token(extra)}))[1].startswith("invalid_assertion:"))
+            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token(header={"alg":"none","kid":"test"})}),(None,"invalid_assertion:jwt_algorithm"))
             self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Authenticated-User-Email":"admin@example.test"}),(None,"no_assertion"))
             self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token({"email":"outsider@example.test"})}),(None,"unmapped"))
             verify.return_value=False
-            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token()}),(None,"invalid_assertion"))
+            self.assertEqual(await runtime.access_account(ctx,env,{"Cf-Access-Jwt-Assertion":token()}),(None,"invalid_assertion:signature"))
         self.assertTrue(runtime.access_login_url(env).startswith(issuer+"/cdn-cgi/access/login/test.test.workers.dev?"))
     async def test_documents(self):
         files={}
